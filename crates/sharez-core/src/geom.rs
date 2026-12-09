@@ -62,6 +62,32 @@ impl Rect {
         (!r.is_empty()).then_some(r)
     }
 
+    /// The smallest rectangle that holds both.
+    #[must_use]
+    pub fn union(&self, other: &Rect) -> Rect {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Rect::new(
+            x,
+            y,
+            self.right().max(other.right()) - x,
+            self.bottom().max(other.bottom()) - y,
+        )
+    }
+
+    #[must_use]
+    pub fn centre(&self) -> (f64, f64) {
+        (self.x + self.width / 2.0, self.y + self.height / 2.0)
+    }
+
+    /// How far a point is from the rectangle; 0 inside it.
+    #[must_use]
+    pub fn distance_to(&self, x: f64, y: f64) -> f64 {
+        let dx = (self.x - x).max(x - self.right()).max(0.0);
+        let dy = (self.y - y).max(y - self.bottom()).max(0.0);
+        dx.hypot(dy)
+    }
+
     /// Shrinks each edge by the given amount, e.g. to remove a client-side shadow.
     #[must_use]
     pub fn inset(&self, left: f64, top: f64, right: f64, bottom: f64) -> Rect {
@@ -150,6 +176,27 @@ impl Mapping {
             height: (bottom - top) as u32,
         };
         (p.width > 0 && p.height > 0).then_some(p)
+    }
+
+    /// Converts a logical position to (fractional) buffer coordinates. Not clipped.
+    #[must_use]
+    pub fn to_buffer(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            (x - self.logical.x) * self.scale_x(),
+            (y - self.logical.y) * self.scale_y(),
+        )
+    }
+
+    /// The logical rectangle a buffer rectangle covers.
+    #[must_use]
+    pub fn to_logical_rect(&self, p: PixelRect) -> Rect {
+        let (x, y) = self.to_logical(f64::from(p.x), f64::from(p.y));
+        Rect::new(
+            x,
+            y,
+            f64::from(p.width) / self.scale_x(),
+            f64::from(p.height) / self.scale_y(),
+        )
     }
 
     /// Converts a buffer position to logical coordinates.

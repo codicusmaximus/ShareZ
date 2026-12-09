@@ -12,7 +12,7 @@ use futures_util::{
     future::{Either, select},
 };
 use gstreamer::{self as gst, prelude::*};
-use sharez_core::{DisplayServer, Mapping, PixelRect, Rect, Session};
+use sharez_core::{DisplayServer, Layout, Mapping, PixelRect, Rect, Session};
 
 use crate::{
     Audio, Error, Format, Options, Result,
@@ -75,15 +75,18 @@ fn check(video: &VideoIn, audio: &[AudioIn], format: Format) -> Result<()> {
 }
 
 impl Recorder {
-    /// Gets ready to record `region` of the screen: everything is set up, but nothing is
-    /// recorded until [`Recorder::begin`]. Both rectangles are logical; `screen` is the whole
-    /// desktop, used when the portal doesn't say which part of it was shared.
+    /// Gets ready to record `region` (logical) of the screen: everything is set up, but nothing
+    /// is recorded until [`Recorder::begin`]. `screen` maps the whole desktop onto the frozen
+    /// frame the region was picked on, which on X11 is the root window; `layout` is the
+    /// monitors.
     ///
-    /// On Wayland the desktop may first ask which screen to share.
+    /// On Wayland only one monitor is shared, the one `region` is mostly on, and the desktop may
+    /// first ask which one that is.
     pub async fn prepare(
         session: &Session,
         region: Rect,
-        screen: Rect,
+        screen: Mapping,
+        layout: &Layout,
         options: &Options,
         format: Format,
     ) -> Result<Self> {
@@ -93,8 +96,11 @@ impl Recorder {
             DisplayServer::Wayland => {
                 // Before the share dialog, so a missing plugin doesn't waste the user's click.
                 check(&VideoIn::PipeWire { fd: -1, node: 0 }, &audio, format)?;
-                let cast = screencast::open().await?;
-                let area = cast.area.unwrap_or(screen);
+                let cast = screencast::open(region, layout).await?;
+                let area = cast
+                    .area
+                    .or_else(|| layout.monitor_for(&region))
+                    .unwrap_or(screen.logical);
                 if region.intersection(&area).is_none() {
                     cast.close().await;
                     return Err(Error::RegionNotShared);
@@ -117,15 +123,11 @@ impl Recorder {
                 }
             }
             DisplayServer::X11 => {
-                // X11 has no scaling: logical coordinates are pixels.
-                let px = Mapping {
-                    logical: screen,
-                    buffer_width: screen.width as u32,
-                    buffer_height: screen.height as u32,
-                }
-                .to_pixels(&region)
-                .and_then(PixelRect::even)
-                .ok_or(Error::RegionNotShared)?;
+                // The frozen frame was the root window, so its pixels are the root's.
+                let px = screen
+                    .to_pixels(&region)
+                    .and_then(PixelRect::even)
+                    .ok_or(Error::RegionNotShared)?;
                 let video = VideoIn::X11 {
                     x: px.x,
                     y: px.y,

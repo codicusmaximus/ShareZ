@@ -1,4 +1,5 @@
-//! The full-screen region overlay shown on the frozen frame.
+//! The region overlay shown on the frozen frame: one full-screen window on each monitor, all
+//! showing parts of one frame and sharing one selection.
 
 mod selector;
 mod view;
@@ -12,11 +13,13 @@ use std::{
 };
 
 use gtk::{gdk, glib, prelude::*};
-use sharez_core::{Frame, Mapping, PixelRect, Rect};
+use sharez_core::{Frame, Layout, Mapping, PixelRect, Rect};
 use sharez_windows::{Elements, Target, Window, WindowKind};
 
 use selector::{Key, Outcome};
-use view::View;
+use view::{Scene, View};
+
+use crate::monitors::Monitor;
 
 /// Keys pressed this soon after the overlay opens are ignored, so the hotkey that started the
 /// capture can't also end it (ShareX does the same).
@@ -27,7 +30,10 @@ pub type LateElements = Pin<Box<dyn Future<Output = Option<Elements>>>>;
 
 /// Everything captured before the overlay opens.
 pub struct Snapshot {
+    /// Every monitor, as one image.
     pub frame: Frame,
+    /// The monitors the frame was taken of.
+    pub monitors: Vec<Monitor>,
     /// Windows topmost first, in logical screen coordinates.
     pub windows: Vec<Window>,
     /// Reading every app's accessibility tree can take a while (an app that doesn't answer costs
@@ -45,8 +51,10 @@ pub struct Selection {
     pub pixels: PixelRect,
     /// In logical screen coordinates.
     pub logical: Rect,
-    /// The whole screen the overlay covered, logical.
-    pub screen: Rect,
+    /// How the frozen frame, every monitor, maps onto the desktop.
+    pub screen: Mapping,
+    /// The monitors the overlay covered.
+    pub layout: Layout,
     /// When a window (or something in it) was picked and `window_pixels` asked for it: the
     /// window's own pixels under the selection, without whatever covered it. `None` if the
     /// desktop couldn't give them.
@@ -59,8 +67,8 @@ type Done = Box<dyn FnOnce(Option<Selection>)>;
 /// Ends the overlay with what the selector decided, and whether to annotate the result.
 type Finish = Rc<dyn Fn(Outcome, bool)>;
 
-/// Opens the overlay. `done` gets the chosen region, or `None` if cancelled, just before the
-/// overlay closes.
+/// Opens the overlay, one window on each monitor. `done` gets the chosen region, or `None` if
+/// cancelled, just before the overlay closes.
 pub fn show(
     app: Option<&gtk::Application>,
     snapshot: Snapshot,
@@ -68,47 +76,41 @@ pub fn show(
 ) {
     let Snapshot {
         frame,
+        monitors,
         windows,
         elements,
         window_pixels,
     } = snapshot;
-    let texture = gdk::MemoryTexture::new(
-        frame.width as i32,
-        frame.height as i32,
-        gdk::MemoryFormat::R8g8b8a8,
-        &glib::Bytes::from(&frame.data[..]),
-        frame.stride(),
-    );
-    let view = View::new(texture.upcast());
-    let window = gtk::Window::builder()
-        .title("ShareZ Capture")
-        .decorated(false)
-        .child(&view)
-        .build();
-    window.set_application(app);
+    let scene = scene(&frame, &monitors);
+    let mapping = scene.mapping;
 
-    let snapper = Rc::new(Snapper {
-        targets: RefCell::new(windows.iter().cloned().map(Target::opaque).collect()),
-        elements: RefCell::new(None),
-        element: Cell::new(None),
-        hovered: Cell::new(None),
-        pressed: Cell::new(None),
-        busy: Cell::new(false),
-        pointer: Cell::new((0.0, 0.0)),
-    });
+    // One window per monitor. Without monitors (GTK can't list them), one window over whatever
+    // the desktop gives it, showing the frame from its corner as before.
+    let places: Vec<(Option<gdk::Monitor>, Rect)> = if monitors.is_empty() {
+        vec![(None, mapping.logical)]
+    } else {
+        monitors
+            .into_iter()
+            .map(|m| (Some(m.monitor), m.area))
+            .collect()
+    };
+    let windows_shown = overlay_windows(app, &scene, &places);
+    let snapper = Snapper::new(&windows);
     let done: Rc<RefCell<Option<Done>>> = Rc::new(RefCell::new(Some(Box::new(done))));
     let close = {
-        let window = window.clone();
+        let all: Vec<gtk::Window> = windows_shown.iter().map(|(w, _)| w.clone()).collect();
         move |result: Option<Selection>| {
             // While the overlay still has focus, so `done` can set the clipboard on Wayland.
             if let Some(done) = done.borrow_mut().take() {
                 done(result);
             }
-            window.destroy();
+            for window in &all {
+                window.destroy();
+            }
         }
     };
     let finish = {
-        let view = view.clone();
+        let scene = Rc::clone(&scene);
         let snapper = Rc::clone(&snapper);
         let closing = Cell::new(false);
         move |outcome: Outcome, annotate: bool| {
@@ -123,7 +125,7 @@ pub fn show(
             };
             let selection = Selection {
                 annotate,
-                ..selection(&view, pixels)
+                ..selection(&scene, pixels)
             };
             let Some(picked) = picked else {
                 return close(Some(selection));
@@ -131,7 +133,7 @@ pub fn show(
             // Asking the desktop for the window takes a moment; the overlay stays up meanwhile so
             // the clipboard can still be set.
             closing.set(true);
-            view.set_cursor_from_name(Some("progress"));
+            scene.set_cursor("progress");
             let close = close.clone();
             glib::spawn_future_local(async move {
                 let window_image = match sharez_windows::capture(&picked).await {
@@ -150,14 +152,64 @@ pub fn show(
     };
     let finish: Finish = Rc::new(finish);
     snapper.take_elements(windows, elements);
-    add_pointer_controllers(&view, &snapper, &finish);
-    add_key_controller(&window, &view, &snapper, &finish);
-
-    time_first_paint(&window);
-    window.fullscreen();
-    window.present();
-    view.grab_focus();
+    let opened = Instant::now();
+    for ((window, view), (monitor, _)) in windows_shown.iter().zip(&places) {
+        add_pointer_controllers(view, &scene, &snapper, &finish);
+        add_key_controller(window, &scene, &snapper, &finish, opened);
+        match monitor {
+            Some(monitor) => window.fullscreen_on_monitor(monitor),
+            None => window.fullscreen(),
+        }
+    }
+    if let Some((window, _)) = windows_shown.first() {
+        time_first_paint(window);
+    }
+    for (window, view) in &windows_shown {
+        window.present();
+        view.grab_focus();
+    }
     crate::timing::mark("overlay presented");
+}
+
+/// The frozen frame and where it sits on the desktop.
+fn scene(frame: &Frame, monitors: &[Monitor]) -> Rc<Scene> {
+    let texture = gdk::MemoryTexture::new(
+        frame.width as i32,
+        frame.height as i32,
+        gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from(&frame.data[..]),
+        frame.stride(),
+    );
+    let layout = crate::monitors::layout_of(monitors);
+    let mapping = layout.frame_mapping(frame.width, frame.height);
+    if layout.bounds() != Some(mapping.logical) {
+        eprintln!(
+            "The screenshot ({}×{}) doesn't match the monitors {:?}; assuming it starts at {:?}.",
+            frame.width, frame.height, layout.monitors, mapping.logical
+        );
+    }
+    Scene::new(texture.upcast(), mapping, layout)
+}
+
+/// One borderless window with a view of `scene` for each monitor's area.
+fn overlay_windows(
+    app: Option<&gtk::Application>,
+    scene: &Rc<Scene>,
+    places: &[(Option<gdk::Monitor>, Rect)],
+) -> Vec<(gtk::Window, View)> {
+    places
+        .iter()
+        .map(|(_, area)| {
+            let view = View::new(scene, *area);
+            let window = gtk::Window::builder()
+                .title("ShareZ Capture")
+                .decorated(false)
+                .child(&view)
+                .build();
+            window.set_application(app);
+            (window, view)
+        })
+        .collect()
 }
 
 /// For `SHAREZ_TIMING`: notes when the overlay is mapped and when its first frame is drawn.
@@ -182,36 +234,37 @@ fn time_first_paint(window: &gtk::Window) {
     });
 }
 
-fn selection(view: &View, pixels: PixelRect) -> Selection {
-    let (sx, sy) = view.scale();
+fn selection(scene: &Scene, pixels: PixelRect) -> Selection {
     Selection {
         pixels,
-        logical: Rect::new(
-            f64::from(pixels.x) / sx,
-            f64::from(pixels.y) / sy,
-            f64::from(pixels.width) / sx,
-            f64::from(pixels.height) / sy,
-        ),
-        screen: Rect::new(0.0, 0.0, f64::from(view.width()), f64::from(view.height())),
+        logical: scene.mapping.to_logical_rect(pixels),
+        screen: scene.mapping,
+        layout: scene.layout.clone(),
         window_image: None,
         annotate: false,
     }
 }
 
-fn add_pointer_controllers(view: &View, snapper: &Rc<Snapper>, finish: &Finish) {
+fn add_pointer_controllers(view: &View, scene: &Rc<Scene>, snapper: &Rc<Snapper>, finish: &Finish) {
+    // Positions arrive in this view's coordinates, even past its edges while a button is held
+    // (the drag stays with the monitor it started on), so they are turned into desktop
+    // coordinates here and everything after works across monitors.
     let motion = gtk::EventControllerMotion::new();
     motion.connect_motion(glib::clone!(
         #[weak]
         view,
+        #[strong]
+        scene,
         #[strong]
         snapper,
         move |c, x, y| {
             let state = c.current_event_state();
             let square = state.contains(gdk::ModifierType::SHIFT_MASK);
             let move_frame = state.contains(gdk::ModifierType::CONTROL_MASK);
-            let (bx, by) = view.to_buffer(x, y);
-            view.update(|s| s.motion(bx, by, square, move_frame));
-            snapper.hover(&view, x, y);
+            let (lx, ly) = view.to_logical(x, y);
+            let (bx, by) = scene.to_buffer(lx, ly);
+            scene.update(|s| s.motion(bx, by, square, move_frame));
+            snapper.hover(&scene, lx, ly);
         }
     ));
     view.add_controller(motion);
@@ -222,16 +275,21 @@ fn add_pointer_controllers(view: &View, snapper: &Rc<Snapper>, finish: &Finish) 
         #[weak]
         view,
         #[strong]
+        scene,
+        #[strong]
         snapper,
         move |_, x, y| {
             snapper.press();
-            let (bx, by) = view.to_buffer(x, y);
-            view.update(|s| s.press(bx, by));
+            let (lx, ly) = view.to_logical(x, y);
+            let (bx, by) = scene.to_buffer(lx, ly);
+            scene.update(|s| s.press(bx, by));
         }
     ));
     drag.connect_drag_end(glib::clone!(
         #[weak]
         view,
+        #[strong]
+        scene,
         #[strong]
         finish,
         move |g, dx, dy| {
@@ -241,8 +299,9 @@ fn add_pointer_controllers(view: &View, snapper: &Rc<Snapper>, finish: &Finish) 
             let annotate = g
                 .current_event_state()
                 .contains(gdk::ModifierType::ALT_MASK);
-            let (bx, by) = view.to_buffer(x + dx, y + dy);
-            finish(view.update(|s| s.release(bx, by)), annotate);
+            let (lx, ly) = view.to_logical(x + dx, y + dy);
+            let (bx, by) = scene.to_buffer(lx, ly);
+            finish(scene.update(|s| s.release(bx, by)), annotate);
         }
     ));
     view.add_controller(drag);
@@ -250,50 +309,52 @@ fn add_pointer_controllers(view: &View, snapper: &Rc<Snapper>, finish: &Finish) 
     let right = gtk::GestureClick::new();
     right.set_button(gdk::BUTTON_SECONDARY);
     right.connect_pressed(glib::clone!(
-        #[weak]
-        view,
+        #[strong]
+        scene,
         move |_, _, _, _| {
-            view.update(selector::Selector::right_press);
+            scene.update(selector::Selector::right_press);
         }
     ));
     right.connect_released(glib::clone!(
-        #[weak]
-        view,
+        #[strong]
+        scene,
         #[strong]
         finish,
-        move |_, _, _, _| finish(view.update(selector::Selector::right_release), false)
+        move |_, _, _, _| finish(scene.update(selector::Selector::right_release), false)
     ));
     view.add_controller(right);
 
     let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
     scroll.connect_scroll(glib::clone!(
-        #[weak]
-        view,
-        #[upgrade_or]
-        glib::Propagation::Proceed,
+        #[strong]
+        scene,
         move |_, _, dy| {
-            view.update(|s| s.scroll(dy < 0.0));
+            scene.update(|s| s.scroll(dy < 0.0));
             glib::Propagation::Stop
         }
     ));
     view.add_controller(scroll);
 }
 
-fn add_key_controller(window: &gtk::Window, view: &View, snapper: &Rc<Snapper>, finish: &Finish) {
-    let opened = Instant::now();
+/// `opened` is when the overlay opened, shared by every monitor's window.
+fn add_key_controller(
+    window: &gtk::Window,
+    scene: &Rc<Scene>,
+    snapper: &Rc<Snapper>,
+    finish: &Finish,
+    opened: Instant,
+) {
     let keys = gtk::EventControllerKey::new();
     keys.connect_key_pressed(glib::clone!(
-        #[weak]
-        view,
+        #[strong]
+        scene,
         #[strong]
         finish,
         #[strong]
         snapper,
-        #[upgrade_or]
-        glib::Propagation::Proceed,
         move |_, key, _, _| {
             if is_ctrl(key) {
-                view.update(|s| s.set_moving(true));
+                scene.update(|s| s.set_moving(true));
                 return glib::Propagation::Proceed;
             }
             if opened.elapsed() < INPUT_DELAY {
@@ -308,17 +369,17 @@ fn add_key_controller(window: &gtk::Window, view: &View, snapper: &Rc<Snapper>, 
                 gdk::Key::space => Key::Space,
                 _ => return glib::Propagation::Proceed,
             };
-            finish(view.update(|s| s.key(key)), false);
+            finish(scene.update(|s| s.key(key)), false);
             glib::Propagation::Stop
         }
     ));
     // Ctrl alone shows or hides the corner magnifiers without waiting for the mouse to move.
     keys.connect_key_released(glib::clone!(
-        #[weak]
-        view,
+        #[strong]
+        scene,
         move |_, key, _, _| {
             if is_ctrl(key) {
-                view.update(|s| s.set_moving(false));
+                scene.update(|s| s.set_moving(false));
             }
         }
     ));
@@ -346,6 +407,18 @@ struct Snapper {
 }
 
 impl Snapper {
+    fn new(windows: &[Window]) -> Rc<Self> {
+        Rc::new(Self {
+            targets: RefCell::new(windows.iter().cloned().map(Target::opaque).collect()),
+            elements: RefCell::new(None),
+            element: Cell::new(None),
+            hovered: Cell::new(None),
+            pressed: Cell::new(None),
+            busy: Cell::new(false),
+            pointer: Cell::new((0.0, 0.0)),
+        })
+    }
+
     /// Snaps inside windows once the accessibility trees arrive.
     fn take_elements(self: &Rc<Self>, windows: Vec<Window>, elements: LateElements) {
         let this = Rc::downgrade(self);
@@ -381,23 +454,14 @@ impl Snapper {
     }
 
     /// Highlights `r`, part of target `t`.
-    fn set_hover(&self, view: &View, t: Option<usize>, r: Option<Rect>) {
+    fn set_hover(&self, scene: &Scene, t: Option<usize>, r: Option<Rect>) {
         self.hovered.set(t);
-        let pixels = r.and_then(|r| {
-            let (w, h) = (f64::from(view.width()), f64::from(view.height()));
-            let (sx, sy) = view.scale();
-            Mapping {
-                logical: Rect::new(0.0, 0.0, w, h),
-                buffer_width: (w * sx).round() as u32,
-                buffer_height: (h * sy).round() as u32,
-            }
-            .to_pixels(&r)
-        });
-        view.update(|s| s.set_hover(pixels));
+        let pixels = r.and_then(|r| scene.mapping.to_pixels(&r));
+        scene.update(|s| s.set_hover(pixels));
     }
 
-    /// `x`/`y` are logical; the overlay covers the screen from its origin.
-    fn hover(self: &Rc<Self>, view: &View, x: f64, y: f64) {
+    /// `x`/`y` are logical desktop coordinates.
+    fn hover(self: &Rc<Self>, scene: &Rc<Scene>, x: f64, y: f64) {
         self.pointer.set((x, y));
         let target = self.target_at(x, y);
         match (target, self.element.get()) {
@@ -405,24 +469,24 @@ impl Snapper {
             (Some(t), _) => {
                 self.element.set(None);
                 let visible = self.targets.borrow()[t].visible;
-                self.set_hover(view, Some(t), Some(visible));
+                self.set_hover(scene, Some(t), Some(visible));
             }
             (None, _) => {
                 self.element.set(None);
-                self.set_hover(view, None, None);
+                self.set_hover(scene, None, None);
             }
         }
         if target.is_some() && self.elements.borrow().is_some() && !self.busy.replace(true) {
             let this = Rc::clone(self);
-            let view = view.clone();
+            let scene = Rc::clone(scene);
             glib::spawn_future_local(async move {
-                this.look_up_elements(&view).await;
+                this.look_up_elements(&scene).await;
                 this.busy.set(false);
             });
         }
     }
 
-    async fn look_up_elements(&self, view: &View) {
+    async fn look_up_elements(&self, scene: &Scene) {
         let Some(elements) = self.elements.borrow().clone() else {
             return;
         };
@@ -441,7 +505,7 @@ impl Snapper {
             if let Some(&inner) = path.last() {
                 self.element.set(Some((t, inner)));
                 self.set_hover(
-                    view,
+                    scene,
                     Some(t),
                     inner.intersection(&target.visible).or(Some(inner)),
                 );
@@ -461,57 +525,41 @@ const RECORDING_FOCUS_WAIT: Duration = Duration::from_secs(3);
 
 type Flashed = Box<dyn FnOnce()>;
 
-/// A quick white flash over the whole screen, for screenshots taken without the overlay. `done`
+/// A quick white flash over every monitor, for screenshots taken without the overlay. `done`
 /// runs once the flash has focus (or it waited long enough), so `done` can set the clipboard on
 /// Wayland, where only the focused app may.
 pub fn flash(app: Option<&gtk::Application>, done: impl FnOnce() + 'static) {
-    cover(app, 0.5, FLASH, FOCUS_WAIT, done);
+    cover(app, true, 0.5, FLASH, FOCUS_WAIT, done);
 }
 
-/// The same without the flash: a window too faint to notice takes focus just long enough for
-/// `done` to set the clipboard. For recordings, which have nothing to flash about.
+/// The same without the flash: a window too faint to notice, on one monitor, takes focus just
+/// long enough for `done` to set the clipboard. For recordings, which have nothing to flash about.
 pub fn focus(app: Option<&gtk::Application>, done: impl FnOnce() + 'static) {
-    cover(app, FAINT, Duration::ZERO, RECORDING_FOCUS_WAIT, done);
+    cover(
+        app,
+        false,
+        FAINT,
+        Duration::ZERO,
+        RECORDING_FOCUS_WAIT,
+        done,
+    );
 }
 
 /// The focus window's white, a few levels above nothing. GNOME 51 never shows a window that has
 /// drawn only transparent pixels, and a window it hasn't shown can't get focus.
 const FAINT: f64 = 0.02;
 
-/// A window over the whole screen, `peak` white fading out over `fade`, that runs `done` once it
-/// has focus, or after `wait` without it.
+/// A window over the whole screen (every monitor when `everywhere`), `peak` white fading out over
+/// `fade`, that runs `done` once one of them has focus, or after `wait` without it.
 fn cover(
     app: Option<&gtk::Application>,
+    everywhere: bool,
     peak: f64,
     fade: Duration,
     wait: Duration,
     done: impl FnOnce() + 'static,
 ) {
-    let css = gtk::CssProvider::new();
-    css.load_from_string(
-        "window.sharez-flash { background: transparent; }
-         .sharez-flash-light { background: white; }",
-    );
-    if let Some(display) = gdk::Display::default() {
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &css,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-    }
-    let light = gtk::Box::builder()
-        .css_classes(["sharez-flash-light"])
-        .opacity(peak)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    let window = gtk::Window::builder()
-        .title(COVER_TITLE)
-        .decorated(false)
-        .css_classes(["sharez-flash"])
-        .child(&light)
-        .build();
-    window.set_application(app);
+    let (windows, lights) = cover_windows(app, everywhere, peak);
 
     let done: Rc<RefCell<Option<Flashed>>> = Rc::new(RefCell::new(Some(Box::new(done))));
     let run = {
@@ -523,15 +571,17 @@ fn cover(
         }
     };
     let run = Rc::new(run);
-    window.connect_is_active_notify(glib::clone!(
-        #[strong]
-        run,
-        move |w| {
-            if w.is_active() {
-                run();
+    for window in &windows {
+        window.connect_is_active_notify(glib::clone!(
+            #[strong]
+            run,
+            move |w| {
+                if w.is_active() {
+                    run();
+                }
             }
-        }
-    ));
+        ));
+    }
     glib::timeout_add_local_once(
         wait,
         glib::clone!(
@@ -553,7 +603,7 @@ fn cover(
     );
     // Fade out, then close once `done` has run.
     let started = Instant::now();
-    let fading = window.clone();
+    let fading = windows.clone();
     glib::timeout_add_local(Duration::from_millis(16), move || {
         let t = if fade.is_zero() {
             // No fade: stay as drawn until `done` has run.
@@ -561,17 +611,80 @@ fn cover(
         } else {
             started.elapsed().as_secs_f64() / fade.as_secs_f64()
         };
-        light.set_opacity(peak * (1.0 - t.min(1.0)));
+        for light in &lights {
+            light.set_opacity(peak * (1.0 - t.min(1.0)));
+        }
         if t < 1.0 || done.borrow().is_some() {
             return glib::ControlFlow::Continue;
         }
-        fading.destroy();
+        for window in &fading {
+            window.destroy();
+        }
         glib::ControlFlow::Break
     });
 
-    window.fullscreen();
-    window.present();
-    ask_shell_for_focus(&window, wait);
+    for window in &windows {
+        window.present();
+    }
+    // One is enough to hold the focus.
+    ask_shell_for_focus(&windows[0], wait);
+}
+
+/// The cover's windows, on every monitor or just one, and the white each shows.
+fn cover_windows(
+    app: Option<&gtk::Application>,
+    everywhere: bool,
+    peak: f64,
+) -> (Vec<gtk::Window>, Vec<gtk::Box>) {
+    let css = gtk::CssProvider::new();
+    css.load_from_string(
+        "window.sharez-flash { background: transparent; }
+         .sharez-flash-light { background: white; }",
+    );
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+    let monitors: Vec<Option<gdk::Monitor>> = if everywhere {
+        crate::monitors::all()
+            .into_iter()
+            .map(|m| Some(m.monitor))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let monitors = if monitors.is_empty() {
+        vec![None]
+    } else {
+        monitors
+    };
+    let (windows, lights) = monitors
+        .iter()
+        .map(|monitor| {
+            let light = gtk::Box::builder()
+                .css_classes(["sharez-flash-light"])
+                .opacity(peak)
+                .hexpand(true)
+                .vexpand(true)
+                .build();
+            let window = gtk::Window::builder()
+                .title(COVER_TITLE)
+                .decorated(false)
+                .css_classes(["sharez-flash"])
+                .child(&light)
+                .build();
+            window.set_application(app);
+            match monitor {
+                Some(monitor) => window.fullscreen_on_monitor(monitor),
+                None => window.fullscreen(),
+            }
+            (window, light)
+        })
+        .unzip();
+    (windows, lights)
 }
 
 /// The cover's title, which the GNOME helper finds it by.

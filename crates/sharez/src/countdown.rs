@@ -5,7 +5,7 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 
 use futures_util::future::{Either, select};
 use gtk::{cairo, glib, prelude::*};
-use sharez_core::{Rect, Session};
+use sharez_core::{Layout, Rect, Session};
 use sharez_record::Stop;
 
 use crate::outline::{overlay_window, place};
@@ -79,10 +79,16 @@ fn draw(cr: &cairo::Context, side: f64, number: u32, opacity: f64) {
 pub async fn run(
     session: &Session,
     region: Rect,
+    layout: &Layout,
     speed: f64,
     stop: &async_channel::Receiver<Stop>,
 ) -> bool {
-    let rect = badge(region);
+    // Centred on the part of the region on one monitor, so it never straddles two.
+    let shown = layout
+        .monitor_for(&region)
+        .and_then(|m| region.intersection(&m))
+        .unwrap_or(region);
+    let rect = badge(shown);
     let started: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
     let area = gtk::DrawingArea::new();
     area.set_draw_func(glib::clone!(

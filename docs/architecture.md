@@ -6,7 +6,7 @@ server, while **how windows are found** depends on the desktop.
 
 | Crate | Role |
 |---|---|
-| `sharez-core` | Geometry (`Rect`, `PixelRect`, `Mapping`), the RGBA `Frame` and session detection. No platform dependencies. |
+| `sharez-core` | Geometry (`Rect`, `PixelRect`, `Mapping`), the monitor `Layout`, the RGBA `Frame` and session detection. No platform dependencies. |
 | `sharez-capture` | Freezing the screen: the screenshot portal on Wayland, the root window on X11. |
 | `sharez-windows` | Listing windows (a KWin script on KDE, the ShareZ Helper extension or GNOME Shell's accessibility tree on GNOME, EWMH on X11) and finding elements inside them through AT-SPI. |
 | `sharez-record` | Region recording: the screencast portal or X11 root window into a GStreamer pipeline that crops, encodes and mixes audio. |
@@ -39,6 +39,37 @@ The KDE spike run is why this rule exists: at 135 % scaling the portal described
 1671×1114, but the video buffers were 2256×1504, and a crop computed in the wrong unit came out the
 wrong size in the wrong place. Video crops are also trimmed to even sizes (`PixelRect::even`) for
 4:2:0 encoders.
+
+## Multiple monitors
+
+All desktops ShareZ supports put every monitor in one logical space. It can start at negative
+coordinates (a monitor left of or above the primary one) and need not be a rectangle (a 1080p
+monitor beside a 1440p one leaves a strip that is on no monitor). `sharez_core::Layout` holds the
+monitors' logical rectangles, which ShareZ reads from GTK (`monitors.rs`): on Wayland GTK gets them
+from `xdg-output`, on X11 from RandR, so they line up with listed windows.
+
+- **The frozen frame** covers the bounding box of every monitor at one scale, the largest any
+  monitor uses: GNOME's stage screenshot, KWin's workspace screenshot (which the KDE portal uses)
+  and the X11 root window all work that way. `Layout::frame_mapping` gives the frame's `Mapping`
+  onto the desktop; if the frame's shape doesn't match the monitors, it falls back to the old
+  single-screen assumption and says so.
+- **The region overlay** is one fullscreen window per monitor (`fullscreen_on_monitor`), each a
+  `View` of one shared `Scene`: the frame's texture, its mapping, the layout and the one
+  `Selector`. Each view turns its own coordinates into desktop coordinates by adding its monitor's
+  origin, so a drag that starts on one monitor and ends on another is one selection (the button
+  grab keeps sending the drag to the window it started in, past its edges). Any change redraws
+  every view. The magnifier and size label stay on the monitor under them.
+- **The shutter flash** covers every monitor; the faint window that takes focus to copy a
+  recording needs only one.
+- **Recording** on Wayland shares one monitor through the portal, so a region across two is trimmed
+  to the monitor that shows most of it before recording starts, and the outline shows what is
+  recorded. Restore tokens are kept per monitor (`screencast-restore-tokens`), so recording on a
+  second monitor asks once for it and then never again; a token that brings back the wrong monitor
+  is dropped and the desktop asks. When the portal gives a stream's size but not its position,
+  the monitor of that size is used. On X11 `ximagesrc` reads the region from the root window,
+  across monitors.
+- **The countdown** sits in the part of the region on one monitor; the **annotator** sizes itself
+  to fit the smallest monitor, since apps on Wayland don't choose where their windows open.
 
 ## Toolkit
 
@@ -198,8 +229,8 @@ interpolation option; ShareX's animations.
 
 ## Not built yet
 
-- Multi-monitor overlay: the frozen frame covers all monitors, but the overlay is one full-screen
-  window and assumes the screen starts at 0,0. It will become one overlay per monitor using each
-  monitor's `Mapping`.
+- Recording a region that spans monitors on Wayland (the portal shares one monitor at a time;
+  ShareZ records the part on the monitor with most of it).
+- A "capture the monitor under the pointer" hotkey, as ShareX's Active Monitor.
 - Moving the cursor with arrow keys, as ShareX does: Wayland doesn't let apps warp the pointer.
 - Recording extras: a microphone level meter and gain, and a start countdown.
