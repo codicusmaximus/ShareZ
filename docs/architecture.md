@@ -61,12 +61,15 @@ from `xdg-output`, on X11 from RandR, so they line up with listed windows.
   every view. The magnifier and size label stay on the monitor under them.
 - **The shutter flash** covers every monitor; the faint window that takes focus to copy a
   recording needs only one.
-- **Recording** on Wayland shares one monitor through the portal, so a region across two is trimmed
-  to the monitor that shows most of it before recording starts, and the outline shows what is
-  recorded. Restore tokens are kept per monitor (`screencast-restore-tokens`), so recording on a
-  second monitor asks once for it and then never again; a token that brings back the wrong monitor
-  is dropped and the desktop asks. When the portal gives a stream's size but not its position,
-  the monitor of that size is used. On X11 `ximagesrc` reads the region from the root window,
+- **Recording** on Wayland asks the portal for monitors with `multiple` set, so the share dialog
+  lets the user pick every monitor at once; ShareZ records the stream whose monitor shows most of
+  the region. Restore tokens are kept with the monitors they share (`screencast-restore-tokens`),
+  so after picking every monitor once the dialog never comes back, and after picking one at a time
+  it comes back once per monitor at most. A token that doesn't share the region's monitor is
+  dropped and the desktop asks. When the portal gives a stream's size but not its position, a
+  single stream is matched to the monitor of that size. A region across two monitors is trimmed
+  to the monitor that shows most of it before recording starts (one stream is recorded), and the
+  outline shows what is recorded. On X11 `ximagesrc` reads the region from the root window,
   across monitors.
 - **The countdown** sits in the part of the region on one monitor; the **annotator** sizes itself
   to fit the smallest monitor, since apps on Wayland don't choose where their windows open.
@@ -146,8 +149,9 @@ pulsesrc (default input)     ┴→ audiomixer → limiter → AAC or Opus ─�
   stays 32-bit float, where it can go over full scale without distorting, until a peak limiter
   (a pad probe on `identity name=limiter`) brings it under −1 dBFS: the gain drops at once when a
   sample would go over and recovers over about 0.2 s. A single track goes through it too.
-- **Portal session.** The ScreenCast restore token is saved in
-  `~/.local/state/sharez/screencast-restore-token`, so the share dialog appears only once.
+- **Portal session.** ScreenCast restore tokens are saved in
+  `~/.local/state/sharez/screencast-restore-tokens` with the monitors they share (see Multiple
+  monitors), so the share dialog appears only once.
 - **Stopping** sends EOS so the muxer writes its index; a recording that doesn't finish within
   10 seconds is reported as possibly unplayable. When the desktop ends the share (the portal
   session's `Closed` signal, or an error from the video source), ShareZ saves just as if Stop had
