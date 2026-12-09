@@ -990,18 +990,10 @@ impl Annotator {
             let e = self.editor.borrow();
             (f64::from(e.canvas().width), f64::from(e.canvas().height))
         };
-        let monitor = gdk::Display::default()
-            .and_then(|d| d.monitors().item(0))
-            .and_then(|m| m.downcast::<gdk::Monitor>().ok())
-            .map(|m| m.geometry());
-        let (sw, sh) = monitor.map_or((1600.0, 900.0), |g| {
-            (f64::from(g.width()), f64::from(g.height()))
+        // The smallest monitor, so it fits wherever the desktop opens it.
+        let (sw, sh, s) = crate::monitors::smallest().map_or((1600.0, 900.0, 1.0), |(m, scale)| {
+            (m.width, m.height, scale)
         });
-        let s = monitor
-            .and_then(|_| gdk::Display::default())
-            .and_then(|d| d.monitors().item(0))
-            .and_then(|m| m.downcast::<gdk::Monitor>().ok())
-            .map_or(1.0, |m| f64::from(m.scale_factor()));
         let chrome = (40.0, 140.0);
         let (max_w, max_h) = (sw * 0.9 - chrome.0, sh * 0.85 - chrome.1);
         let fit = (max_w / (w / s)).min(max_h / (h / s)).min(1.0);

@@ -2,8 +2,10 @@
 //! Looks follow ShareX's region capture (dim 20 %, a two-tone dashed border, a 150 px circular
 //! magnifier of 15×15 pixels with a grid, and small info panels).
 
+use std::{cell::RefCell, rc::Rc};
+
 use gtk::{gdk, glib, graphene, gsk, pango, prelude::*, subclass::prelude::*};
-use sharez_core::PixelRect;
+use sharez_core::{Layout, Mapping, PixelRect, Rect};
 
 use super::selector::{Outcome, Selector};
 
@@ -30,10 +32,72 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> graphene::Rect {
     graphene::Rect::new(x, y, w, h)
 }
 
+/// What every monitor's view shows: the frozen frame of the whole desktop and the one selection
+/// on it. Shared by the views, so a region can be drawn from one monitor onto another.
+#[derive(Debug)]
+pub struct Scene {
+    texture: gdk::Texture,
+    /// How the frame maps onto the desktop.
+    pub mapping: Mapping,
+    pub layout: Layout,
+    selector: RefCell<Selector>,
+    views: RefCell<Vec<glib::WeakRef<View>>>,
+}
+
+impl Scene {
+    pub fn new(texture: gdk::Texture, mapping: Mapping, layout: Layout) -> Rc<Self> {
+        let selector = Selector::new(mapping.buffer_width, mapping.buffer_height);
+        Rc::new(Self {
+            texture,
+            mapping,
+            layout,
+            selector: RefCell::new(selector),
+            views: RefCell::new(Vec::new()),
+        })
+    }
+
+    /// Runs `f` on the selector, and redraws every monitor if needed.
+    pub fn update(&self, f: impl FnOnce(&mut Selector) -> Outcome) -> Outcome {
+        let outcome = f(&mut self.selector.borrow_mut());
+        if outcome != Outcome::Nothing {
+            self.redraw();
+        }
+        outcome
+    }
+
+    fn redraw(&self) {
+        for view in self
+            .views
+            .borrow()
+            .iter()
+            .filter_map(glib::WeakRef::upgrade)
+        {
+            view.queue_draw();
+        }
+    }
+
+    pub fn set_cursor(&self, name: &str) {
+        for view in self
+            .views
+            .borrow()
+            .iter()
+            .filter_map(glib::WeakRef::upgrade)
+        {
+            view.set_cursor_from_name(Some(name));
+        }
+    }
+
+    /// A logical position as (fractional) buffer pixels of the frame.
+    pub fn to_buffer(&self, x: f64, y: f64) -> (f64, f64) {
+        self.mapping.to_buffer(x, y)
+    }
+}
+
 #[derive(Debug)]
 struct State {
-    texture: gdk::Texture,
-    selector: Selector,
+    scene: Rc<Scene>,
+    /// The part of the desktop this view shows: its monitor, logical.
+    area: Rect,
 }
 
 mod imp {
@@ -73,54 +137,37 @@ glib::wrapper! {
 }
 
 impl View {
-    pub fn new(texture: gdk::Texture) -> Self {
+    /// A view of `scene` showing `area`, one monitor's part of the desktop.
+    pub fn new(scene: &Rc<Scene>, area: Rect) -> Self {
         let view: Self = glib::Object::builder().build();
-        let selector = Selector::new(texture.width() as u32, texture.height() as u32);
-        view.imp().state.replace(Some(State { texture, selector }));
+        view.imp().state.replace(Some(State {
+            scene: Rc::clone(scene),
+            area,
+        }));
+        scene.views.borrow_mut().push(view.downgrade());
         view.set_cursor_from_name(Some("crosshair"));
         view.set_focusable(true);
         view
     }
 
-    /// Buffer pixels per logical pixel, horizontally and vertically.
-    pub fn scale(&self) -> (f64, f64) {
+    /// A position in this view as logical desktop coordinates.
+    pub fn to_logical(&self, x: f64, y: f64) -> (f64, f64) {
         let state = self.imp().state.borrow();
-        let s = state.as_ref().expect("view state");
-        (
-            f64::from(s.texture.width()) / f64::from(self.width().max(1)),
-            f64::from(s.texture.height()) / f64::from(self.height().max(1)),
-        )
-    }
-
-    /// Runs `f` on the selector with a point converted from widget to buffer coordinates, and
-    /// redraws if needed.
-    pub fn update(&self, f: impl FnOnce(&mut Selector) -> Outcome) -> Outcome {
-        let outcome = f(&mut self
-            .imp()
-            .state
-            .borrow_mut()
-            .as_mut()
-            .expect("view state")
-            .selector);
-        if outcome != Outcome::Nothing {
-            self.queue_draw();
-        }
-        outcome
-    }
-
-    pub fn to_buffer(&self, x: f64, y: f64) -> (f64, f64) {
-        let (sx, sy) = self.scale();
-        (x * sx, y * sy)
+        let area = state.as_ref().expect("view state").area;
+        (area.x + x, area.y + y)
     }
 }
 
-/// One frame's drawing, in logical widget coordinates.
+/// One frame's drawing, in this view's logical coordinates (its monitor's top left is 0,0).
 struct Painter<'a> {
     view: &'a View,
-    state: &'a State,
+    scene: &'a Scene,
+    selector: std::cell::Ref<'a, Selector>,
     snapshot: &'a gtk::Snapshot,
-    width: f32,
-    height: f32,
+    /// The monitor this view shows, logical.
+    area: Rect,
+    /// The whole desktop the frame covers, in view coordinates.
+    desktop: graphene::Rect,
     sx: f32,
     sy: f32,
     /// One device pixel, so lines stay crisp at fractional scales.
@@ -129,57 +176,91 @@ struct Painter<'a> {
 
 impl<'a> Painter<'a> {
     fn new(view: &'a View, state: &'a State, snapshot: &'a gtk::Snapshot) -> Self {
-        let (width, height) = (view.width() as f32, view.height() as f32);
+        let scene = &*state.scene;
         let px = view
             .native()
             .and_then(|n| n.surface())
             .map_or(1.0, |s| 1.0 / s.scale() as f32);
+        let area = state.area;
+        let d = scene.mapping.logical;
         Self {
             view,
-            state,
+            scene,
+            selector: scene.selector.borrow(),
             snapshot,
-            width,
-            height,
-            sx: state.texture.width() as f32 / width.max(1.0),
-            sy: state.texture.height() as f32 / height.max(1.0),
+            area,
+            desktop: rect(
+                (d.x - area.x) as f32,
+                (d.y - area.y) as f32,
+                d.width as f32,
+                d.height as f32,
+            ),
+            sx: scene.mapping.scale_x() as f32,
+            sy: scene.mapping.scale_y() as f32,
             px,
         }
     }
 
-    fn to_view(&self, r: PixelRect) -> graphene::Rect {
-        rect(
-            r.x as f32 / self.sx,
-            r.y as f32 / self.sy,
-            r.width as f32 / self.sx,
-            r.height as f32 / self.sy,
+    /// A buffer position in view coordinates.
+    fn point_to_view(&self, bx: f32, by: f32) -> (f32, f32) {
+        (
+            self.desktop.x() + bx / self.sx,
+            self.desktop.y() + by / self.sy,
         )
+    }
+
+    fn to_view(&self, r: PixelRect) -> graphene::Rect {
+        let (x, y) = self.point_to_view(r.x as f32, r.y as f32);
+        rect(x, y, r.width as f32 / self.sx, r.height as f32 / self.sy)
+    }
+
+    /// The monitor at (or nearest) a point in view coordinates, in view coordinates: what panels
+    /// and magnifiers there keep inside, so they never straddle two monitors.
+    fn monitor_at(&self, x: f32, y: f32) -> graphene::Rect {
+        let (lx, ly) = (self.area.x + f64::from(x), self.area.y + f64::from(y));
+        let m = self
+            .scene
+            .layout
+            .monitor_nearest(lx, ly)
+            .unwrap_or(self.area);
+        rect(
+            (m.x - self.area.x) as f32,
+            (m.y - self.area.y) as f32,
+            m.width as f32,
+            m.height as f32,
+        )
+    }
+
+    /// Whether `r` (view coordinates) shows on this view at all.
+    fn visible(&self, r: &graphene::Rect) -> bool {
+        r.intersection(&rect(
+            0.0,
+            0.0,
+            self.view.width() as f32,
+            self.view.height() as f32,
+        ))
+        .is_some()
     }
 
     fn paint(&self) {
         let snap = self.snapshot;
-        snap.append_texture(
-            &self.state.texture,
-            &rect(0.0, 0.0, self.width, self.height),
-        );
-        let selection = self.state.selector.selection();
-        let active = selection.or(self.state.selector.hover());
+        snap.append_texture(&self.scene.texture, &self.desktop);
+        let selection = self.selector.selection();
+        let active = selection.or(self.selector.hover());
         match active {
             Some(r) => {
                 let r = self.to_view(r);
                 self.dim_outside(&r);
                 self.border(&r);
             }
-            None => snap.append_color(
-                &rgba(0.0, 0.0, 0.0, DIM),
-                &rect(0.0, 0.0, self.width, self.height),
-            ),
+            None => snap.append_color(&rgba(0.0, 0.0, 0.0, DIM), &self.desktop),
         }
         if let Some(sel) = selection {
             let r = self.to_view(sel);
             self.centre_cross(&r);
             self.size_label(sel, &r);
         }
-        match selection.filter(|_| self.state.selector.moving()) {
+        match selection.filter(|_| self.selector.moving()) {
             // While moving, one magnifier on each corner, outside the region, so every edge can be
             // lined up at once.
             Some(sel) => {
@@ -196,7 +277,7 @@ impl<'a> Painter<'a> {
                 }
             }
             None => {
-                if let Some(pixel) = self.state.selector.pointer_pixel() {
+                if let Some(pixel) = self.selector.pointer_pixel() {
                     self.magnifier(pixel, (true, true));
                 }
             }
@@ -205,18 +286,15 @@ impl<'a> Painter<'a> {
 
     fn dim_outside(&self, r: &graphene::Rect) {
         let dim = rgba(0.0, 0.0, 0.0, DIM);
-        let (w, h) = (self.width, self.height);
+        let d = &self.desktop;
+        let (left, top) = (d.x(), d.y());
+        let (right, bottom) = (left + d.width(), top + d.height());
         let snap = self.snapshot;
-        snap.append_color(&dim, &rect(0.0, 0.0, w, r.y()));
-        snap.append_color(
-            &dim,
-            &rect(0.0, r.y() + r.height(), w, h - r.y() - r.height()),
-        );
-        snap.append_color(&dim, &rect(0.0, r.y(), r.x(), r.height()));
-        snap.append_color(
-            &dim,
-            &rect(r.x() + r.width(), r.y(), w - r.x() - r.width(), r.height()),
-        );
+        let (rr, rb) = (r.x() + r.width(), r.y() + r.height());
+        snap.append_color(&dim, &rect(left, top, d.width(), r.y() - top));
+        snap.append_color(&dim, &rect(left, rb, d.width(), bottom - rb));
+        snap.append_color(&dim, &rect(left, r.y(), r.x() - left, r.height()));
+        snap.append_color(&dim, &rect(rr, r.y(), right - rr, r.height()));
     }
 
     /// A one-device-pixel accent line with a black 5-on 5-off dash on top, just inside `r`.
@@ -293,40 +371,51 @@ impl<'a> Painter<'a> {
         snap.restore();
     }
 
-    /// "W × H" below the selection's bottom-left corner, or above it if there's no room.
+    /// "W × H" below the selection's bottom-left corner, or above it if there's no room, kept on
+    /// that corner's monitor.
     fn size_label(&self, sel: PixelRect, r: &graphene::Rect) {
+        let mon = self.monitor_at(r.x(), r.y() + r.height());
         let layout = self.layout(&format!("{} × {}", sel.width, sel.height));
-        let (w, h) = Self::panel_size(&layout);
+        let (width, height) = Self::panel_size(&layout);
         let mut y = r.y() + r.height() + 8.0;
-        if y + h > self.height {
-            y = (r.y() - h - 8.0).max(0.0);
+        if y + height > mon.y() + mon.height() {
+            y = (r.y() - height - 8.0).max(mon.y());
         }
-        self.panel(&layout, r.x().clamp(0.0, (self.width - w).max(0.0)), y);
+        let x = r
+            .x()
+            .clamp(mon.x(), (mon.x() + mon.width() - width).max(mon.x()));
+        if self.visible(&rect(x, y, width, height)) {
+            self.panel(&layout, x, y);
+        }
     }
 
     /// A magnifier centred on buffer pixel `bx`/`by`, placed to the right and below it, or to the
-    /// left and above as `(right, down)` says, flipping where it would leave the screen.
+    /// left and above as `(right, down)` says, flipping where it would leave its monitor.
     fn magnifier(&self, (bx, by): (u32, u32), (right, down): (bool, bool)) {
-        let n = self.state.selector.magnifier_pixels() as f32;
+        let n = self.selector.magnifier_pixels() as f32;
         let size = MAGNIFIER_SIZE;
         let cell = size / n;
         let info = self.layout(&format!("X: {bx} Y: {by}"));
         let (info_w, info_h) = Self::panel_size(&info);
         let total_h = size + 2.0 + PANEL_GAP + info_h;
 
-        let (cx, cy) = ((bx as f32 + 0.5) / self.sx, (by as f32 + 0.5) / self.sy);
-        let place = |c: f32, extent: f32, forward: bool, limit: f32| {
+        let (cx, cy) = self.point_to_view(bx as f32 + 0.5, by as f32 + 0.5);
+        let m = self.monitor_at(cx, cy);
+        let place = |c: f32, extent: f32, forward: bool, (lo, hi): (f32, f32)| {
             let after = c + MAGNIFIER_OFFSET;
             let before = c - MAGNIFIER_OFFSET - extent;
             let fits = if forward {
-                after + extent <= limit
+                after + extent <= hi
             } else {
-                before >= 0.0
+                before >= lo
             };
             if forward == fits { after } else { before }
         };
-        let x = place(cx, size + 2.0, right, self.width);
-        let y = place(cy, total_h, down, self.height);
+        let x = place(cx, size + 2.0, right, (m.x(), m.x() + m.width()));
+        let y = place(cy, total_h, down, (m.y(), m.y() + m.height()));
+        if !self.visible(&rect(x, y, size + 2.0, total_h)) {
+            return;
+        }
         let (x, y) = (
             (x / self.px).round() * self.px,
             (y / self.px).round() * self.px,
@@ -343,10 +432,11 @@ impl<'a> Painter<'a> {
             inner.x() + size / 2.0 - cell / 2.0,
             inner.y() + size / 2.0 - cell / 2.0,
         );
-        let frame_w = self.state.texture.width() as f32 * cell;
-        let frame_h = self.state.texture.height() as f32 * cell;
+        let texture = &self.scene.texture;
+        let frame_w = texture.width() as f32 * cell;
+        let frame_h = texture.height() as f32 * cell;
         snap.append_scaled_texture(
-            &self.state.texture,
+            texture,
             gsk::ScalingFilter::Nearest,
             &rect(
                 ix - bx as f32 * cell,

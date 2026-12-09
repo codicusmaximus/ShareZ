@@ -6,6 +6,7 @@ mod countdown;
 mod file_transfer;
 mod hotkey_settings;
 mod hotkeys;
+mod monitors;
 mod outline;
 mod output;
 mod overlay;
@@ -1009,6 +1010,7 @@ async fn select_region(ui: &Ui, purpose: Purpose) -> Result<Option<Picked>, Stri
     let screen = (frame.width, frame.height);
     let snapshot = overlay::Snapshot {
         frame: frame.clone(),
+        monitors: monitors::all(),
         windows,
         elements: Box::pin(async move { elements.await.ok().flatten() }),
         // A recording films the screen, so it shows whatever covers the window anyway.
@@ -1251,7 +1253,7 @@ async fn record_region(ui: &Rc<Ui>, copy: bool) -> Result<(), String> {
         }
         return Ok(());
     };
-    let selection = picked.selection;
+    let selection = on_one_monitor(&session, picked.selection);
     let options = Options {
         audio: Audio {
             desktop: ui.desktop_audio.is_active(),
@@ -1264,6 +1266,7 @@ async fn record_region(ui: &Rc<Ui>, copy: bool) -> Result<(), String> {
         &session,
         selection.logical,
         selection.screen,
+        &selection.layout,
         &options,
         format,
     )
@@ -1282,7 +1285,9 @@ async fn record_region(ui: &Rc<Ui>, copy: bool) -> Result<(), String> {
         settings.countdown.then_some(settings.countdown_speed)
     };
     let stopped = match countdown {
-        Some(speed) => countdown::run(&session, selection.logical, speed, &rx).await,
+        Some(speed) => {
+            countdown::run(&session, selection.logical, &selection.layout, speed, &rx).await
+        }
         None => false,
     };
     let began = if stopped {
@@ -1328,6 +1333,21 @@ async fn record_region(ui: &Rc<Ui>, copy: bool) -> Result<(), String> {
         None => {}
     }
     Ok(())
+}
+
+/// On Wayland the desktop shares one monitor at a time, so a region across two records the part
+/// on the monitor that has most of it. Trimmed before recording so the outline shows what is
+/// recorded.
+fn on_one_monitor(session: &Session, mut selection: Selection) -> Selection {
+    if session.display == DisplayServer::Wayland
+        && let Some(monitor) = selection.layout.monitor_for(&selection.logical)
+        && let Some(on_one) = selection.logical.intersection(&monitor)
+        && on_one != selection.logical
+    {
+        eprintln!("The region spans monitors; recording the part on the monitor at {monitor:?}.");
+        selection.logical = on_one;
+    }
+    selection
 }
 
 async fn list_windows_for(session: &Session) -> Vec<sharez_windows::Window> {
