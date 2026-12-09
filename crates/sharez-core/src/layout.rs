@@ -128,7 +128,7 @@ mod tests {
     #[test]
     fn empty_monitors_are_dropped() {
         let l = Layout::new(vec![Rect::new(0.0, 0.0, 0.0, 0.0)]);
-        assert!(l.monitors.is_empty());
+        assert_eq!(l.monitors, Vec::<Rect>::new());
         assert_eq!(l.bounds(), None);
     }
 
